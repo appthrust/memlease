@@ -1,0 +1,35 @@
+syntax = "proto3";
+package memlease.v1;
+
+// The authenticated client identity, not the request, selects namespace and slot.
+service Registry {
+  rpc Execute(Command) returns (Reply);
+  rpc Inspect(Empty) returns (Health);
+}
+message Empty {}
+message Record {
+  string node = 1;
+  uint64 instance = 2;
+  string address = 3;
+  bool draining = 4;
+  uint64 expires_ms = 5;
+}
+message Put { Record record = 1; optional string version = 2; }
+message Get { string node = 1; }
+message Remove { string node = 1; string version = 2; }
+message Command {
+  oneof op { Put put = 1; Get get = 2; Empty list = 3; Remove remove = 4; }
+}
+enum Outcome { ERROR = 0; OK = 1; MISSING = 2; CONFLICT = 3; }
+message Reply {
+  Outcome status = 1;
+  uint64 clock_ms = 2;
+  optional string version = 3;
+  Record record = 4;
+  repeated string nodes = 5;
+}
+message Health { string role = 1; string mode = 2; bool hot = 3; uint64 index = 4; }
+
+// Private peer protocol. Each frame is a single versioned JSON replication packet.
+service Mirror { rpc Exchange(Frame) returns (Frame); }
+message Frame { bytes data = 1; }
