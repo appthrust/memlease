@@ -14,15 +14,7 @@ volume.
 lock. A membership lease does not grant ownership of application data. Clients
 must fence writes in their own storage system.
 
-```mermaid
-flowchart LR
-    C[Clients] -->|gRPC over mTLS| A[Active]
-    A -->|Snapshot and ordered changes| B[Standby]
-    B -->|Acknowledgements| A
-    A -->|Renew| K[One Kubernetes Lease]
-    B -->|Observe and acquire| K
-    C -->|Data and ownership| D[Application storage]
-```
+![Clients send heartbeats to the active MemLease daemon, which replicates to a standby. Both share one Kubernetes Lease. Application data and ownership go directly to storage.](assets/architecture.svg)
 
 ## Why we built MemLease
 
@@ -252,3 +244,7 @@ The registry admits up to 1,024 namespaces, 1,024 node IDs per namespace and
 3,072 node IDs across the pair. Removed IDs remain as tombstones and count
 toward these limits. At capacity, new registrations fail rather than evicting
 records. Account for process churn, not just concurrent members.
+
+## License
+
+MemLease is licensed under the [Apache License 2.0](LICENSE).
