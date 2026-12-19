@@ -28,7 +28,18 @@ message Reply {
   Record record = 4;
   repeated string nodes = 5;
 }
-message Health { string role = 1; string mode = 2; bool hot = 3; uint64 index = 4; }
+message Health {
+  string role = 1;
+  string mode = 2;
+  bool hot = 3;
+  uint64 index = 4;
+  // SHA-256 of the exact applied --clients-file bytes; empty for static config.
+  string clients_sha256 = 5;
+  // True if the last observed file could not be applied. The old ACL remains active.
+  bool clients_reload_failed = 6;
+  // Authenticated caller's (namespace, slot, address), independent of its leaf.
+  string client_identity_sha256 = 7;
+}
 
 // Private peer protocol. Each frame is a single versioned JSON replication packet.
 service Mirror { rpc Exchange(Frame) returns (Frame); }

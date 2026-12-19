@@ -3,7 +3,7 @@
 use crate::membership::{endpoint, node_id};
 use crate::now_ms;
 use crate::rpc::{self, Outcome, command::Op, registry_client::RegistryClient};
-use crate::transport::Tls;
+use crate::transport::{Tls, channel};
 use anyhow::{Result, bail, ensure};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -11,18 +11,24 @@ use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, unix::UCred};
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::task::JoinSet;
-use tokio::time::{Instant, timeout, timeout_at};
-use tonic::{Code, Status, transport::Channel};
+use tokio::sync::mpsc;
+use tokio::task::{JoinSet, spawn_blocking};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tonic::{
+    Code, Status,
+    transport::{Certificate, Channel, Identity},
+};
 
 const REQUEST_LIMIT: usize = 16 * 1024;
 const REPLY_LIMIT: usize = 1024 * 1024;
 const RPC_BUDGET: Duration = Duration::from_millis(1600);
 const WRITE_MARGIN: Duration = Duration::from_millis(50);
+const RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 const SKEW_MS: u64 = 2000;
 const TTL_MS: u64 = 20_000;
 pub const ERROR_LINE: &[u8] = b"{\"status\":\"error\"}\n";
@@ -36,39 +42,26 @@ pub struct Config {
 }
 
 pub struct Client {
-    endpoints: Vec<RegistryClient<Channel>>,
-    address: String,
+    source: Arc<Source>,
+    channels: Channels,
     preferred: Option<usize>,
 }
 
-impl Client {
-    pub fn new(config: Config) -> Result<Self> {
-        ensure!(
-            endpoint(&config.address),
-            "expected a host:port member address"
-        );
-        ensure!(!config.endpoints.is_empty(), "missing registry endpoints");
-        let mut endpoints = Vec::with_capacity(config.endpoints.len());
-        for (i, url) in config.endpoints.iter().enumerate() {
-            ensure!(
-                !config.endpoints[..i].contains(url),
-                "duplicate registry endpoint"
-            );
-            endpoints.push(
-                RegistryClient::new(config.tls.channel(url)?)
-                    .max_decoding_message_size(REPLY_LIMIT)
-                    .max_encoding_message_size(REQUEST_LIMIT),
-            );
-        }
-        Ok(Self {
-            endpoints,
-            address: config.address,
-            preferred: None,
-        })
-    }
+// The CA and endpoint order are fixed at startup. Only the two identity
+// paths are followed again, including across projected-volume symlink swaps.
+struct Source {
+    config: Config,
+    ca: Certificate,
+}
 
-    /// Preserve configuration order. An unreachable endpoint is not a standby.
-    pub async fn status(&self) -> Result<Vec<Option<rpc::Health>>> {
+#[derive(Clone)]
+struct Channels {
+    endpoints: Vec<RegistryClient<Channel>>,
+    leaf: String,
+}
+
+impl Channels {
+    async fn status(&self) -> Result<Vec<Option<rpc::Health>>> {
         let mut probes = JoinSet::new();
         for (i, mut client) in self.endpoints.iter().cloned().enumerate() {
             probes.spawn(async move {
@@ -86,6 +79,171 @@ impl Client {
             health[i] = result;
         }
         Ok(health)
+    }
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+// Compare policy revisions within a probe, not across the rotation: adding
+// the second leaf necessarily changes the policy, but not the writer.
+fn agreed_identity(health: &[Option<rpc::Health>]) -> Option<&str> {
+    let [Some(first), _, ..] = health else {
+        return None;
+    };
+    (valid_digest(&first.client_identity_sha256)
+        && valid_digest(&first.clients_sha256)
+        && health.iter().all(|item| {
+            item.as_ref().is_some_and(|h| {
+                !h.clients_reload_failed
+                    && h.clients_sha256 == first.clients_sha256
+                    && h.client_identity_sha256 == first.client_identity_sha256
+            })
+        }))
+    .then_some(&first.client_identity_sha256)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+fn stamp(path: &Path) -> Result<FileStamp> {
+    let meta = fs::metadata(path)?;
+    ensure!(meta.is_file(), "invalid TLS identity file");
+    Ok(FileStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        modified: (meta.mtime(), meta.mtime_nsec()),
+        changed: (meta.ctime(), meta.ctime_nsec()),
+    })
+}
+
+impl Source {
+    fn connect(&self, identity: Identity, leaf: String) -> Result<Channels> {
+        let mut endpoints = Vec::with_capacity(self.config.endpoints.len());
+        for url in &self.config.endpoints {
+            endpoints.push(
+                RegistryClient::new(channel(url, identity.clone(), self.ca.clone())?)
+                    .max_decoding_message_size(REPLY_LIMIT)
+                    .max_encoding_message_size(REQUEST_LIMIT),
+            );
+        }
+        Ok(Channels { endpoints, leaf })
+    }
+
+    fn generation(&self) -> Result<[FileStamp; 2]> {
+        let tls = &self.config.tls;
+        Ok([stamp(&tls.cert)?, stamp(&tls.key)?])
+    }
+
+    // Never mark a failed generation as applied: the key may arrive later,
+    // or the second daemon may authorize it without another file change.
+    async fn changed(
+        self: &Arc<Self>,
+        active: &str,
+        applied: &mut Option<[FileStamp; 2]>,
+    ) -> Result<(Channels, [FileStamp; 2])> {
+        loop {
+            sleep(RELOAD_INTERVAL).await;
+            let source = Arc::clone(self);
+            let last = *applied;
+            let read = spawn_blocking(move || -> Result<_> {
+                let generation = source.generation()?;
+                if Some(generation) == last {
+                    return Ok(None);
+                }
+                Ok(Some((generation, source.config.tls.identity_with_leaf()?)))
+            });
+            let Ok(Some((generation, (identity, leaf)))) = read.await? else {
+                continue;
+            };
+            if leaf == active {
+                *applied = Some(generation);
+            } else if let Ok(next) = self.connect(identity, leaf) {
+                return Ok((next, generation));
+            }
+        }
+    }
+
+    async fn watch(
+        self: Arc<Self>,
+        initial: Channels,
+        updates: mpsc::Sender<Channels>,
+    ) -> Result<()> {
+        // Capture the old identity while it is still authorized, even when
+        // workerd is idle. Never infer it from a replacement certificate.
+        let mut applied = None;
+        let pinned = loop {
+            let health = initial.status().await?;
+            if let Some(id) = agreed_identity(&health) {
+                break id.to_owned();
+            }
+            if health
+                .iter()
+                .all(|h| h.as_ref().is_some_and(|h| h.clients_sha256.is_empty()))
+            {
+                // Static ACL: no rotation evidence. Revisit only on change.
+                self.changed(&initial.leaf, &mut applied).await?;
+            } else {
+                sleep(RELOAD_INTERVAL).await;
+            }
+        };
+        let mut active = initial.leaf;
+        drop(initial.endpoints);
+        loop {
+            let (next, generation) = self.changed(&active, &mut applied).await?;
+            if agreed_identity(&next.status().await?) != Some(pinned.as_str()) {
+                continue;
+            }
+            // Do not install a pair withdrawn while Inspect was in flight.
+            let source = Arc::clone(&self);
+            if spawn_blocking(move || source.generation()).await?.ok() != Some(generation) {
+                continue;
+            }
+            active.clone_from(&next.leaf);
+            applied = Some(generation);
+            updates.send(next).await?;
+        }
+    }
+}
+
+impl Client {
+    pub fn new(config: Config) -> Result<Self> {
+        ensure!(
+            endpoint(&config.address),
+            "expected a host:port member address"
+        );
+        ensure!(!config.endpoints.is_empty(), "missing registry endpoints");
+        for (i, url) in config.endpoints.iter().enumerate() {
+            ensure!(
+                !config.endpoints[..i].contains(url),
+                "duplicate registry endpoint"
+            );
+        }
+        let (identity, leaf) = config.tls.identity_with_leaf()?;
+        let ca = config.tls.ca()?;
+        let source = Arc::new(Source { config, ca });
+        let channels = source.connect(identity, leaf)?;
+        Ok(Self {
+            source,
+            channels,
+            preferred: None,
+        })
+    }
+
+    /// Preserve configuration order. An unreachable endpoint is not a standby.
+    pub async fn status(&self) -> Result<Vec<Option<rpc::Health>>> {
+        self.channels.status().await
     }
 
     async fn execute(&mut self, op: Op, deadline: Instant) -> Result<Vec<u8>> {
@@ -110,7 +268,7 @@ impl Client {
                 i
             }
         };
-        let (index, reply) = dispatch(first, self.endpoints.len(), async |index| {
+        let (index, reply) = dispatch(first, self.channels.endpoints.len(), async |index| {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(Status::deadline_exceeded("registry deadline elapsed"));
@@ -119,7 +277,7 @@ impl Client {
                 op: Some(op.clone()),
             });
             request.set_timeout(remaining);
-            self.endpoints[index]
+            self.channels.endpoints[index]
                 .execute(request)
                 .await
                 .map(tonic::Response::into_inner)
@@ -159,18 +317,35 @@ impl Client {
             _cleanup.bound.mode() & 0o777 == 0o600,
             "registry socket must have mode 0600"
         );
+        let (tx, rx) = mpsc::channel(1);
+        let watch = Arc::clone(&self.source).watch(self.channels.clone(), tx);
         tokio::select! {
             _ = interrupt.recv() => Ok(()),
             _ = terminate.recv() => Ok(()),
-            result = self.serve(&listener) => result,
+            result = watch, if self.channels.endpoints.len() >= 2 => result,
+            result = self.serve(&listener, rx) => result,
         }
     }
 
-    async fn serve(&mut self, listener: &UnixListener) -> Result<()> {
+    async fn serve(
+        &mut self,
+        listener: &UnixListener,
+        mut updates: mpsc::Receiver<Channels>,
+    ) -> Result<()> {
         let mut session = Session::default();
         let mut buffer = vec![0; REQUEST_LIMIT];
         loop {
-            let (mut stream, _) = listener.accept().await?;
+            // Install between requests only. Neither the pinned session nor
+            // the last successful route changes, and Execute is never raced.
+            let (mut stream, _) = tokio::select! {
+                biased;
+                Some(channels) = updates.recv() => {
+                    self.channels = channels;
+                    eprintln!("client TLS identity reloaded");
+                    continue;
+                }
+                accepted = listener.accept() => accepted?,
+            };
             let deadline = Instant::now() + RPC_BUDGET;
             let result = timeout_at(deadline, async {
                 let peer = stream.peer_cred()?;
@@ -181,7 +356,7 @@ impl Client {
                     "invalid registry peer"
                 );
                 let op = read_request(&mut stream, &mut buffer).await?;
-                session.bind(peer, &op, &self.address)?;
+                session.bind(peer, &op, &self.source.config.address)?;
                 self.execute(op, deadline).await
             })
             .await;
@@ -435,6 +610,41 @@ mod tests {
 
     fn put(version: &str) -> String {
         format!(r#"{{"op":"put","record":{RECORD},"version":{version}}}"#)
+    }
+
+    #[test]
+    fn rotation_requires_one_writer_and_a_clean_policy_on_both_nodes() {
+        let old = rpc::Health {
+            client_identity_sha256: "a".repeat(64),
+            clients_sha256: "b".repeat(64),
+            ..Default::default()
+        };
+        let pair = |h: &rpc::Health| [Some(h.clone()), Some(h.clone())];
+        let initial = pair(&old);
+        let id = agreed_identity(&initial).unwrap();
+        let next = rpc::Health {
+            clients_sha256: "c".repeat(64),
+            ..old.clone()
+        };
+        assert_eq!(agreed_identity(&pair(&next)), Some(id));
+        assert_eq!(agreed_identity(&[Some(next.clone())]), None);
+        assert_eq!(agreed_identity(&[Some(next.clone()), None]), None);
+        assert_eq!(agreed_identity(&[Some(old), Some(next.clone())]), None);
+        let mut other = next.clone();
+        other.client_identity_sha256 = "d".repeat(64);
+        assert_ne!(agreed_identity(&pair(&other)), Some(id));
+        assert_eq!(agreed_identity(&[Some(next.clone()), Some(other)]), None);
+        let mut failed = next.clone();
+        failed.clients_reload_failed = true;
+        assert_eq!(agreed_identity(&[Some(next.clone()), Some(failed)]), None);
+        for invalid in ["", "1234", &"G".repeat(64)] {
+            let mut bad = next.clone();
+            bad.clients_sha256 = invalid.into();
+            assert_eq!(agreed_identity(&pair(&bad)), None);
+            bad = next.clone();
+            bad.client_identity_sha256 = invalid.into();
+            assert_eq!(agreed_identity(&pair(&bad)), None);
+        }
     }
 
     #[test]

@@ -161,6 +161,7 @@ impl Replicated {
             mode: mode.into(),
             hot: view.hot && view.role == Role::Leader,
             index: self.index,
+            ..Default::default()
         }
     }
 

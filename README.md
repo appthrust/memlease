@@ -181,6 +181,45 @@ IDs in the authenticated namespace, including expired records. Use
 `memleasectl --config client.json get NODE_ID` to inspect a record and its
 opaque version. An empty registry is normal before the first registration.
 
+### Change client access without restarting the pair
+
+Chart 0.2 requires a daemon with `--clients-file`. It mounts one `clients.json`
+ConfigMap in both Pods, separate from their fixed configuration. Changing
+`clients` alone does not roll the StatefulSets. Alternatively, set
+`clientPolicyConfigMap` to an existing ConfigMap in the release namespace and
+leave `clients` empty. Only one controller should write that ConfigMap.
+For standalone use, supply `--clients-file /path/to/clients.json` and omit
+`clients` from the daemon config. The file contains the client map itself,
+without an outer `clients` field. Replace it atomically, never via `subPath`.
+
+Changes are **not simultaneous**. Check `memleasectl status` with a client
+that remains authorized. Both endpoints must report a false
+`clients_reload_failed` and the expected `clients_sha256` (the SHA-256 of the exact file bytes,
+including any trailing newline). Until then an old grant may still work on
+one replica. A malformed or unreadable update retains the last valid policy;
+an explicit `{}` revokes all registry access, including client status checks.
+Keep an independent monitoring identity if you need authenticated readback.
+
+Rotate a client leaf without changing its writer slot:
+
+1. Add `next_sha256` with the new leaf's fingerprint to the current entry.
+   Wait for both members to apply it. Both certificates now identify the
+   **same writer**; do not start a second writer.
+2. Replace the relay's certificate and key at their existing paths, under
+   the same CA. The relay checks the caller identity on both endpoints so a
+   certificate for another slot cannot take over the socket. Wait for
+   `client TLS identity reloaded` from the relay.
+3. Replace the old map key with the new fingerprint and remove `next_sha256`.
+   Verify both policy digests and confirm the old certificate is denied,
+   including on already-open connections.
+
+To revoke access, remove the entry entirely. This blocks further registry
+operations, not previously acknowledged lease time. Do not assign that slot
+to another process until the old writer has stopped or safely expired.
+Changes to the daemon pair's certificates, CA, peer identity, election or
+listen address are not client-policy changes and still require a separate
+maintenance procedure.
+
 ### Register and renew over gRPC
 
 Generate a client from [the v1 protocol](proto/memlease.proto). Call
