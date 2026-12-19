@@ -1,7 +1,10 @@
-use anyhow::{Context, Result, ensure};
+#[path = "memleased/clients.rs"]
+mod clients;
+
+use anyhow::{Context, Result};
 use clap::Parser;
 use memlease::{
-    ClientId, ElectionConfig, Role, election,
+    ElectionConfig, Role, election,
     replication::Replicated,
     rpc::{
         Command, Empty, Frame, Health, Reply,
@@ -12,13 +15,7 @@ use memlease::{
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{HashMap, HashSet},
-    net::SocketAddr,
-    path::PathBuf,
-    sync::Arc,
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     sync::Mutex,
     time::{MissedTickBehavior, interval, timeout},
@@ -30,6 +27,9 @@ use tonic::{Request, Response, Status, transport::Server};
 struct Args {
     #[arg(long)]
     config: PathBuf,
+    /// Reload client permissions from this JSON file instead of config.clients.
+    #[arg(long)]
+    clients_file: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -39,49 +39,20 @@ struct Config {
     peer: String,
     peer_sha256: String,
     tls: Tls,
-    clients: HashMap<String, ClientId>,
+    #[serde(default, deserialize_with = "clients::present")]
+    clients: Option<clients::Entries>,
     election: ElectionConfig,
 }
 
-fn valid_pin(pin: &str) -> bool {
-    pin.len() == 64
-        && pin
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-impl Config {
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            valid_pin(&self.peer_sha256),
-            "invalid peer certificate fingerprint"
-        );
-        ensure!(!self.clients.is_empty(), "empty client ACL");
-        let mut slots = HashSet::new();
-        let mut addresses = HashSet::new();
-        for (pin, id) in &self.clients {
-            ensure!(
-                valid_pin(pin) && *pin != self.peer_sha256,
-                "invalid or overlapping client fingerprint"
-            );
-            ensure!(
-                memlease::membership::valid_client(id),
-                "invalid namespace, slot or address"
-            );
-            ensure!(
-                slots.insert((&id.namespace, &id.slot))
-                    && addresses.insert((&id.namespace, &id.address)),
-                "duplicate slot or endpoint within namespace"
-            );
-        }
-        Ok(())
-    }
+// Permission changes and registry operations share one serialization point.
+struct State {
+    clients: clients::Access,
+    registry: Replicated,
 }
 
 struct Service {
-    clients: HashMap<String, ClientId>,
     peer: String,
-    state: Arc<Mutex<Replicated>>,
+    state: Arc<Mutex<State>>,
 }
 
 // The chain is verified by rustls before routing. Only its leaf identifies the caller.
@@ -90,34 +61,35 @@ fn fingerprint<T>(req: &Request<T>) -> Option<String> {
     Some(format!("{:x}", Sha256::digest(certs.first()?.as_ref())))
 }
 
-impl Service {
-    fn client<T>(&self, req: &Request<T>) -> Result<&ClientId, Status> {
-        fingerprint(req)
-            .and_then(|key| self.clients.get(&key))
-            .ok_or_else(|| Status::permission_denied("unknown member certificate"))
-    }
-}
-
 #[tonic::async_trait]
 impl Registry for Service {
     async fn execute(&self, req: Request<Command>) -> Result<Response<Reply>, Status> {
-        let id = self.client(&req)?.clone();
+        let pin = fingerprint(&req);
         let mut state = timeout(Duration::from_millis(700), self.state.clone().lock_owned())
             .await
             .map_err(|_| Status::resource_exhausted("registry busy"))?;
         let cmd = req.into_inner();
         // Cancellation may drop a tonic handler at any await. Once a delta can be
         // in flight, the task must run through acknowledgement or disarm.
-        let reply = tokio::spawn(async move { state.execute(&id, &cmd).await })
-            .await
-            .map_err(|_| Status::internal("registry task stopped"))?
-            .ok_or_else(|| Status::failed_precondition("not serving"))?;
+        let reply = tokio::spawn(async move {
+            let State { clients, registry } = &mut *state;
+            let id = clients.authorize(pin.as_deref())?;
+            registry
+                .execute(id, &cmd)
+                .await
+                .ok_or_else(|| Status::failed_precondition("not serving"))
+        })
+        .await
+        .map_err(|_| Status::internal("registry task stopped"))??;
         Ok(Response::new(reply))
     }
 
     async fn inspect(&self, req: Request<Empty>) -> Result<Response<Health>, Status> {
-        self.client(&req)?;
-        Ok(Response::new(self.state.lock().await.health()))
+        let pin = fingerprint(&req);
+        let mut state = self.state.lock().await;
+        let mut health = state.registry.health();
+        state.clients.inspect(pin.as_deref(), &mut health)?;
+        Ok(Response::new(health))
     }
 }
 
@@ -135,6 +107,7 @@ impl Mirror for Service {
             .state
             .lock()
             .await
+            .registry
             .receive(&frame.data)
             .map_err(|_| Status::aborted("replication rejected"))?;
         Ok(Response::new(Frame { data }))
@@ -152,15 +125,19 @@ async fn main() -> Result<()> {
     }));
     let cfg: Config = serde_json::from_slice(
         &std::fs::read(&args.config).context("reading daemon configuration")?,
-    )?;
-    cfg.validate()?;
+    )
+    .map_err(|_| anyhow::anyhow!("invalid daemon configuration"))?;
+    let (tls, own_pin) = cfg.tls.server_with_leaf()?;
+    let clients =
+        clients::Access::start(cfg.clients, args.clients_file, &cfg.peer_sha256, own_pin)?;
     let peer = Arc::new(RemotePeer::new(cfg.tls.channel(&cfg.peer)?));
-    let tls = cfg.tls.server()?;
     let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
     let authority = election::start(cfg.election)?;
-    let state = Arc::new(Mutex::new(Replicated::new(authority.clone(), peer)));
+    let state = Arc::new(Mutex::new(State {
+        clients,
+        registry: Replicated::new(authority.clone(), peer),
+    }));
     let service = Arc::new(Service {
-        clients: cfg.clients,
         peer: cfg.peer_sha256,
         state: state.clone(),
     });
@@ -182,8 +159,9 @@ async fn main() -> Result<()> {
                 anyhow::bail!("election authority fenced; exiting this incarnation");
             }
             let mut state = state.lock().await;
-            state.tick().await;
-            let health = state.health();
+            state.clients.apply_pending();
+            state.registry.tick().await;
+            let health = state.registry.health();
             let current = (health.role, health.mode);
             if previous.as_ref() != Some(&current) {
                 eprintln!(

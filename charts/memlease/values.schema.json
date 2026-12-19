@@ -24,9 +24,9 @@
         "b": {"$ref": "#/definitions/member"}
       }
     },
+    "clientPolicyConfigMap": {"oneOf": [{"const": ""}, {"$ref": "#/definitions/resourceName"}]},
     "clients": {
       "type": "object",
-      "minProperties": 1,
       "additionalProperties": false,
       "patternProperties": {
         "^[a-f0-9]{64}$": {
@@ -36,6 +36,7 @@
           "properties": {
             "namespace": {"$ref": "#/definitions/identityField"},
             "slot": {"$ref": "#/definitions/identityField"},
+            "next_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
             "address": {"type": "string", "maxLength": 260, "pattern": "^\\S+:[1-9][0-9]{0,4}$"}
           }
         }

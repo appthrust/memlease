@@ -37,6 +37,8 @@ message Health {
   string clients_sha256 = 5;
   // True if the last observed file could not be applied. The old ACL remains active.
   bool clients_reload_failed = 6;
+  // Authenticated caller's (namespace, slot, address), independent of its leaf.
+  string client_identity_sha256 = 7;
 }
 
 // Private peer protocol. Each frame is a single versioned JSON replication packet.

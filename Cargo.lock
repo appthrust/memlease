@@ -854,6 +854,7 @@ dependencies = [
  "protoc-bin-vendored",
  "reqwest",
  "rustix",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",

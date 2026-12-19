@@ -20,8 +20,13 @@ members:
     sha256: ""
 
 # Client leaf DER SHA-256 -> {namespace: ..., slot: ..., address: ...}.
-# Slots and addresses must each be unique within a namespace.
+# Optional next_sha256 admits a replacement leaf for the same writer.
+# Slots and addresses must each be unique within a namespace. {} denies all.
 clients: {}
+
+# For a separate policy owner, specify a pre-existing ConfigMap with a
+# clients.json key and leave clients empty. Never mount this file via subPath.
+clientPolicyConfigMap: ""
 
 # Per member. The pair requires two schedulable hosts.
 resources:

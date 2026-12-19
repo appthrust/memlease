@@ -5,11 +5,22 @@
 {{- if or (eq $members.a.secretName $members.b.secretName) (eq $members.a.sha256 $members.b.sha256) }}
 {{- fail "members must use distinct TLS Secrets and certificate fingerprints" }}
 {{- end }}
+{{- if and .Values.clientPolicyConfigMap .Values.clients }}
+{{- fail "set either clients or clientPolicyConfigMap, not both" }}
+{{- end }}
+{{- $policy := default (printf "%s-clients" .Release.Name) .Values.clientPolicyConfigMap }}
+{{- if or (eq $policy (printf "%s-a" .Release.Name)) (eq $policy (printf "%s-b" .Release.Name)) }}
+{{- fail "clientPolicyConfigMap cannot replace a member configuration" }}
+{{- end }}
+{{- $pins := dict $members.a.sha256 true $members.b.sha256 true }}
 {{- $slots := dict }}
 {{- $addresses := dict }}
 {{- range $pin, $client := .Values.clients }}
-{{- if or (eq $pin $members.a.sha256) (eq $pin $members.b.sha256) }}
-{{- fail "a member certificate cannot also be a client" }}
+{{- range $leaf := compact (list $pin $client.next_sha256) }}
+{{- if hasKey $pins $leaf }}
+{{- fail "client certificate fingerprints must be distinct from all member and client fingerprints" }}
+{{- end }}
+{{- $_ := set $pins $leaf true }}
 {{- end }}
 {{- $slot := list $client.namespace $client.slot | mustToJson }}
 {{- $address := list $client.namespace $client.address | mustToJson }}
@@ -28,6 +39,17 @@
       "uid" (required "lease.uid must pin the existing Lease" .Values.lease.uid)
       "ca" "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
       "token" "/var/run/secrets/kubernetes.io/serviceaccount/token" }}
+{{- if not .Values.clientPolicyConfigMap }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $policy }}
+  namespace: {{ .Release.Namespace | quote }}
+data:
+  clients.json: |-
+    {{- .Values.clients | mustToJson | nindent 4 }}
+---
+{{- end }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
@@ -47,7 +69,6 @@ spec:
       "peer" (printf "https://%s-%s.%s.svc:8443" $.Release.Name $peer $.Release.Namespace)
       "peer_sha256" (index $members $peer).sha256
       "tls" $tls
-      "clients" $.Values.clients
       "election" $election | mustToPrettyJson }}
 ---
 apiVersion: v1
@@ -109,7 +130,7 @@ spec:
         - name: memleased
           image: {{ $.Values.image | quote }}
           imagePullPolicy: {{ $.Values.imagePullPolicy }}
-          args: ["--config", "/etc/memlease/config/config.json"]
+          args: ["--config", "/etc/memlease/config/config.json", "--clients-file", "/etc/memlease/access/clients.json"]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -120,6 +141,9 @@ spec:
               containerPort: 8443
           resources: {{ $.Values.resources | toYaml | nindent 12 }}
           volumeMounts:
+            - name: access
+              mountPath: /etc/memlease/access
+              readOnly: true
             - name: config
               mountPath: /etc/memlease/config
               readOnly: true
@@ -127,6 +151,11 @@ spec:
               mountPath: /etc/memlease/tls
               readOnly: true
       volumes:
+        - name: access
+          configMap:
+            name: {{ $policy }}
+            items:
+              - {key: clients.json, path: clients.json}
         - name: config
           configMap:
             name: {{ $name }}
