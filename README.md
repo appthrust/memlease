@@ -26,11 +26,10 @@ flowchart LR
 
 ## Why we built MemLease
 
-We wanted to run Amethyst on AppThrust's free tier without paying for a
-steady stream of storage requests while nobody was using the app. We could
-replace every workerd process and recover the application data from S3. But
-even with no user traffic, each process still renewed its membership record
-in S3 about once every three seconds.
+We wanted to keep idle costs low for apps running on AppThrust's free tier.
+Storing application data in S3 let us replace every workerd process without
+losing data. But even with no user traffic, each process still renewed its
+membership record in S3 about once every three seconds.
 
 In one idle test, **two workerd processes made 20 membership updates in
 30 seconds**. At that rate, a pair running for 30 days would make about
