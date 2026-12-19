@@ -24,6 +24,33 @@ flowchart LR
     C -->|Data and ownership| D[Application storage]
 ```
 
+## Why we built MemLease
+
+We wanted to run Amethyst on AppThrust's free tier without paying for a
+steady stream of storage requests while nobody was using the app. We could
+replace every workerd process and recover the application data from S3. But
+even with no user traffic, each process still renewed its membership record
+in S3 about once every three seconds.
+
+In one idle test, **two workerd processes made 20 membership updates in
+30 seconds**. At that rate, a pair running for 30 days would make about
+1.73 million PUTs. At the Tokyo price we used for the estimate ($0.0047 per
+1,000 PUTs), that was **$8.12 per month just to say “we're still here.”**
+That estimate excludes reads, storage and compute. It is not a measure of
+net savings.
+
+We tried giving each process its own Kubernetes Lease. That removed the S3
+heartbeat writes, but every additional process meant more work for the API
+server and etcd. We wanted to share one election across many groups of
+workers without making them share a membership list.
+
+The key distinction was what had to survive a crash. A user's edits must
+survive the loss of every process. A heartbeat only matters until it expires.
+MemLease keeps those short-lived records in memory and copies them to a
+standby so a single failure need not interrupt running workers. If both copies
+are lost, it waits for earlier leases to expire rather than guessing which
+workers are still alive.
+
 ## Build
 
 Use Linux with Rust 1.95 or later and a C toolchain. Cargo supplies `protoc`.
