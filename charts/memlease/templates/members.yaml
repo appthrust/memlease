@@ -1,0 +1,141 @@
+{{- if not (regexMatch "^[a-z]([-a-z0-9]*[a-z0-9])?$" .Release.Name) }}
+{{- fail "use a DNS label starting with a letter as the release name" }}
+{{- end }}
+{{- $members := .Values.members }}
+{{- if or (eq $members.a.secretName $members.b.secretName) (eq $members.a.sha256 $members.b.sha256) }}
+{{- fail "members must use distinct TLS Secrets and certificate fingerprints" }}
+{{- end }}
+{{- $slots := dict }}
+{{- $addresses := dict }}
+{{- range $pin, $client := .Values.clients }}
+{{- if or (eq $pin $members.a.sha256) (eq $pin $members.b.sha256) }}
+{{- fail "a member certificate cannot also be a client" }}
+{{- end }}
+{{- $slot := list $client.namespace $client.slot | mustToJson }}
+{{- $address := list $client.namespace $client.address | mustToJson }}
+{{- if or (hasKey $slots $slot) (hasKey $addresses $address) }}
+{{- fail "duplicate client slot or address within a namespace" }}
+{{- end }}
+{{- $_ := set $slots $slot true }}
+{{- $_ := set $addresses $address true }}
+{{- end }}
+{{- $pair := dict "app.kubernetes.io/name" "memlease" "app.kubernetes.io/instance" .Release.Name }}
+{{- $tls := dict "ca" "/etc/memlease/tls/ca.crt" "cert" "/etc/memlease/tls/tls.crt" "key" "/etc/memlease/tls/tls.key" }}
+{{- $election := dict
+      "api" "https://kubernetes.default.svc"
+      "namespace" .Release.Namespace
+      "name" .Values.lease.name
+      "uid" (required "lease.uid must pin the existing Lease" .Values.lease.uid)
+      "ca" "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+      "token" "/var/run/secrets/kubernetes.io/serviceaccount/token" }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {{ $pair | toYaml | nindent 6 }}
+{{- range $id := list "a" "b" }}
+{{- $name := printf "%s-%s" $.Release.Name $id }}
+{{- $labels := merge (dict "memlease.io/member" $id) $pair }}
+{{- $member := index $members $id }}
+{{- $peer := ternary "b" "a" (eq $id "a") }}
+{{- $config := dict
+      "listen" "0.0.0.0:8443"
+      "peer" (printf "https://%s-%s.%s.svc:8443" $.Release.Name $peer $.Release.Namespace)
+      "peer_sha256" (index $members $peer).sha256
+      "tls" $tls
+      "clients" $.Values.clients
+      "election" $election | mustToPrettyJson }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace | quote }}
+data:
+  config.json: |-
+    {{- $config | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace | quote }}
+spec:
+  clusterIP: None
+  selector: {{ $labels | toYaml | nindent 4 }}
+  ports:
+    - name: grpc-tls
+      port: 8443
+      targetPort: grpc-tls
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace | quote }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ $labels | toYaml | nindent 8 }}
+      annotations:
+        memlease.io/config-sha256: {{ $config | sha256sum | quote }}
+        memlease.io/certificate-sha256: {{ $member.sha256 | quote }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels: {{ $pair | toYaml | nindent 18 }}
+      containers:
+        - name: memleased
+          image: {{ $.Values.image | quote }}
+          imagePullPolicy: {{ $.Values.imagePullPolicy }}
+          args: ["--config", "/etc/memlease/config/config.json"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: grpc-tls
+              containerPort: 8443
+          resources: {{ $.Values.resources | toYaml | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/memlease/config
+              readOnly: true
+            - name: tls
+              mountPath: /etc/memlease/tls
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}
+        - name: tls
+          secret:
+            secretName: {{ $member.secretName | quote }}
+            defaultMode: 288 # 0440
+            items:
+              - {key: ca.crt, path: ca.crt}
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
+{{- end }}

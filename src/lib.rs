@@ -1,3 +1,9 @@
+pub mod client;
+pub mod election;
+pub mod membership;
+pub mod replication;
+pub mod transport;
+
 pub mod rpc {
     tonic::include_proto!("memlease.v1");
 }

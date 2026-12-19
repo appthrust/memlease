@@ -1,0 +1,63 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["image", "imagePullPolicy", "lease", "members", "clients"],
+  "properties": {
+    "image": {"type": "string", "pattern": "^\\S+$"},
+    "imagePullPolicy": {"enum": ["Always", "IfNotPresent", "Never"]},
+    "lease": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "uid"],
+      "properties": {
+        "name": {"$ref": "#/definitions/resourceName"},
+        "uid": {"type": "string", "pattern": "^\\S+$"}
+      }
+    },
+    "members": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["a", "b"],
+      "properties": {
+        "a": {"$ref": "#/definitions/member"},
+        "b": {"$ref": "#/definitions/member"}
+      }
+    },
+    "clients": {
+      "type": "object",
+      "minProperties": 1,
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-f0-9]{64}$": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["namespace", "slot", "address"],
+          "properties": {
+            "namespace": {"$ref": "#/definitions/identityField"},
+            "slot": {"$ref": "#/definitions/identityField"},
+            "address": {"type": "string", "maxLength": 260, "pattern": "^\\S+:[1-9][0-9]{0,4}$"}
+          }
+        }
+      }
+    },
+    "resources": {"type": "object"}
+  },
+  "definitions": {
+    "resourceName": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+    },
+    "member": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["secretName", "sha256"],
+      "properties": {
+        "secretName": {"$ref": "#/definitions/resourceName"},
+        "sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      }
+    },
+    "identityField": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\u0000-\u001f\u007f-\u009f]+$"}
+  }
+}

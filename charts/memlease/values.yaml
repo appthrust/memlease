@@ -1,0 +1,30 @@
+# Full image reference, including tag or digest.
+image: ""
+imagePullPolicy: IfNotPresent
+
+# Existing coordination.k8s.io/v1 Lease in the release namespace, with
+# leaseDurationSeconds: 3. Helm never creates, updates or deletes it.
+lease:
+  name: ""
+  uid: ""
+
+# Separate pre-existing Secrets containing ca.crt, tls.crt and tls.key.
+# Each leaf must support serverAuth and clientAuth, with DNS SAN
+# <release>-<member>.<namespace>.svc. Supply its lowercase DER SHA-256.
+members:
+  a:
+    secretName: ""
+    sha256: ""
+  b:
+    secretName: ""
+    sha256: ""
+
+# Client leaf DER SHA-256 -> {namespace: ..., slot: ..., address: ...}.
+# Slots and addresses must each be unique within a namespace.
+clients: {}
+
+# Per member. The pair requires two schedulable hosts.
+resources:
+  requests:
+    cpu: 100m
+    memory: 64Mi
